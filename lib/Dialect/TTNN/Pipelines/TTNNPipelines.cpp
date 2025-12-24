@@ -226,6 +226,13 @@ void createTTNNBackendToEmitCPipeline(
   pm.addPass(createConvertTTNNToEmitCPass());
 }
 
+void createTTNNBackendToSIPUEmitCPipeline(
+    OpPassManager &pm, const TTNNBackendToEmitCPipelineOptions &options) {
+  pm.addPass(ttcore::createTTCoreUnwrapDeviceModulePass());
+  pm.addPass(createConvertTTNNToSIPUEmitCPass());
+}
+
+
 void createTTNNBackendToEmitPyPipeline(
     OpPassManager &pm, const TTNNBackendToEmitPyPipelineOptions &options) {
 
@@ -286,6 +293,12 @@ void registerTTNNPipelines() {
       "ttnn-backend-to-emitc-pipeline",
       "Pipeline lowering TTNN backend to EmitC.",
       mlir::tt::ttnn::createTTNNBackendToEmitCPipeline);
+
+  mlir::PassPipelineRegistration<
+      mlir::tt::ttnn::TTNNBackendToEmitCPipelineOptions>(
+      "ttnn-backend-to-sipu-emitc-pipeline",
+      "Pipeline lowering TTNN backend to SIPU EmitC.",
+      mlir::tt::ttnn::createTTNNBackendToSIPUEmitCPipeline);
 
   // TTNN backend to EmitPy pipeline.
   //

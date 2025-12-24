@@ -12,8 +12,11 @@ namespace mlir::tt {
 
 void populateTTNNToEmitCPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
                                  TypeConverter &typeConverter);
+void populateTTNNToSIPUEmitCPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+                                 TypeConverter &typeConverter);
 
 std::unique_ptr<OperationPass<ModuleOp>> createConvertTTNNToEmitCPass();
+std::unique_ptr<OperationPass<ModuleOp>> createConvertTTNNToSIPUEmitCPass();
 
 } // namespace mlir::tt
 

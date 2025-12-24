@@ -1405,6 +1405,7 @@ struct TTDeviceOpConversionPattern
 };
 } // namespace
 
+
 // GetDeviceOp conversion pattern
 //
 namespace {
@@ -1423,19 +1424,33 @@ public:
   using TTNNToEmitCBaseOpConversionPattern<
       mlir::tt::ttnn::GetDeviceOp>::TTNNToEmitCBaseOpConversionPattern;
 
+  static Value ggml_context;
+
   LogicalResult
   matchAndRewrite(mlir::tt::ttnn::GetDeviceOp srcOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    auto loc = srcOp.getLoc();
+    auto *ctx = rewriter.getContext();
 
-    ttnn_to_emitc::EmitCTTNNEmitter<mlir::tt::ttnn::GetDeviceOp> emitter(
-        srcOp, adaptor, rewriter);
+    // call ggml_init -> ggml_context*
+    auto ggmlCtxPtrTy =
+        emitc::PointerType::get(emitc::OpaqueType::get(ctx, "ggml_context"));
+    auto paramsTy = emitc::OpaqueType::get(ctx, "ggml_init_params");
+    auto params = rewriter.create<emitc::LiteralOp>(
+        loc, paramsTy, "{ 16 * 1024 * 1024, NULL, false }");
+    auto ctxVal = rewriter.create<emitc::CallOpaqueOp>(
+        loc, ggmlCtxPtrTy, "::ggml_init", /*args=*/nullptr, /*tmpl=*/nullptr,
+        params.getResult());
 
-    emitter.replaceOp(*this, {});
 
+    ggml_context = ctxVal.getResult(0);
+    rewriter.replaceOp(srcOp, ggml_context);
     return success();
   }
 };
 } // namespace
+
+Value GetDeviceOpConversionPattern::ggml_context = Value();
 
 // ToDeviceOp conversion pattern
 //
@@ -1448,21 +1463,10 @@ public:
       mlir::tt::ttnn::ToDeviceOp>::TTNNToEmitCBaseOpConversionPattern;
 
   LogicalResult
-  matchAndRewrite(mlir::tt::ttnn::ToDeviceOp srcOp, OpAdaptor adaptor,
+  matchAndRewrite(mlir::tt::ttnn::ToDeviceOp srcOp,
+                  typename mlir::tt::ttnn::ToDeviceOp::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-
-    ttnn_to_emitc::EmitCTTNNEmitter<mlir::tt::ttnn::ToDeviceOp> emitter(
-        srcOp, adaptor, rewriter);
-
-    llvm::SmallVector<mlir::Attribute> args{
-        emitter.emit(srcOp.getInput()),
-        emitter.emit(srcOp.getDevice()),
-        emitter.emit(srcOp.getMemoryConfig()) |
-            emitter.getMemoryConfig(srcOp.getResult()),
-    };
-
-    emitter.replaceOp(*this, args);
-
+    rewriter.replaceOp(srcOp,adaptor.getInput());
     return success();
   }
 };
@@ -1651,6 +1655,75 @@ public:
 };
 } // namespace
 
+static LogicalResult get2DDimsFromAttr(Attribute shapeAttr, int64_t &d0,
+                                       int64_t &d1,
+                                       ConversionPatternRewriter &rewriter,
+                                       Location loc) {
+  if (!shapeAttr) {
+    return rewriter.notifyMatchFailure(loc, "shape attribute is null");
+  }
+
+  // 1) ttnn.shape<...>
+  if (auto ttShape = dyn_cast<tt::ttnn::ShapeAttr>(shapeAttr)) {
+    auto dims = ttShape.getShape(); // ArrayRef<int64_t>
+    if (dims.size() < 2) {
+      return rewriter.notifyMatchFailure(
+          loc, "ttnn.shape must have at least 2 dims");
+    }
+    d0 = dims[0];
+    d1 = dims[1];
+    return success();
+  }
+
+  // 2) [d0, d1]
+  if (auto arr = dyn_cast<ArrayAttr>(shapeAttr)) {
+    if (arr.size() < 2) {
+      return rewriter.notifyMatchFailure(
+          loc, "ArrayAttr shape must have at least 2 elements");
+    }
+    d0 = cast<IntegerAttr>(arr[0]).getInt();
+    d1 = cast<IntegerAttr>(arr[1]).getInt();
+    return success();
+  }
+
+  // 3) dense<i64>[d0, d1]
+  if (auto dense = dyn_cast<DenseI64ArrayAttr>(shapeAttr)) {
+    auto a = dense.asArrayRef();
+    if (a.size() < 2) {
+      return rewriter.notifyMatchFailure(
+          loc, "DenseI64ArrayAttr shape must have at least 2 elements");
+    }
+    d0 = a[0];
+    d1 = a[1];
+    return success();
+  }
+
+  return rewriter.notifyMatchFailure(loc, "unsupported shape attribute kind");
+}
+
+static std::string
+mapDTypeToGgml(std::optional<::mlir::tt::ttcore::DataType> dtOpt) {
+  using ::mlir::tt::ttcore::DataType; // 按需调整命名空间
+  if (!dtOpt.has_value()) {
+    return "::GGML_TYPE_F32"; // default
+  }
+
+  switch (*dtOpt) {
+  case DataType::BFloat16:
+    return "::GGML_TYPE_BF16";
+  case DataType::Float32:
+    return "::GGML_TYPE_F32";
+  // 如果你们确实使用 Float16，并且 GGML 构建里开了 F16 类型：
+  // case DataType::Float16:  return "::GGML_TYPE_F16";
+
+  // 其他整型/不支持类型，保底返回 F32，或者你可以 notifyMatchFailure 再
+  // fallback： case DataType::Int32:    return "::GGML_TYPE_I32"; //
+  // 只有在你确认 ggml_type 有 I32 时打开
+  default:
+    return "::GGML_TYPE_F32";
+  }
+}
+
 // Named FullOp conversion pattern for operations like ttnn::zeros or ttnn::ones
 //
 namespace {
@@ -1666,22 +1739,45 @@ public:
   LogicalResult
   matchAndRewrite(SourceOp srcOp, Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    auto loc = srcOp.getLoc();
+    MLIRContext *ctx = rewriter.getContext();
 
     ttnn_to_emitc::EmitCTTNNEmitter<SourceOp> emitter(srcOp, adaptor, rewriter);
 
-    llvm::SmallVector<mlir::Attribute> args{
-        emitter.emit(srcOp.getShape()),
-        emitter.emit(srcOp.getDtype()),
-        emitter.emit(srcOp.getLayout()),
-        emitter.template emit<
-            ::ttnn::operations::creation::detail::OptionalMeshDevice>(
-            srcOp.getDevice()),
-        emitter.emit(srcOp.getMemoryConfig()) |
-            emitter.getMemoryConfig(srcOp.getResult()),
-    };
+    // 1) 解析 shape -> (d0, d1) 仅 2D
+    int64_t d0 = 0, d1 = 0;
+    if (failed(get2DDimsFromAttr(/*shapeAttr=*/srcOp.getShape(), d0, d1,
+                                 rewriter, loc))) {
+      return failure();
+    }
 
-    emitter.replaceOp(*this, args);
+    std::string ggmlTypeTok = mapDTypeToGgml(srcOp.getDtype());
 
+    auto ggmlTensorPtrTy =
+        emitc::PointerType::get(emitc::OpaqueType::get(ctx, "ggml_tensor"));
+
+    // 5) ggml_type + dims
+    auto ggmlTypeLit = rewriter.create<emitc::LiteralOp>(
+        loc, emitc::OpaqueType::get(ctx, "ggml_type"), ggmlTypeTok);
+    auto i64Ty = rewriter.getI64Type();
+    auto d0Lit =
+        rewriter.create<emitc::LiteralOp>(loc, i64Ty, std::to_string(d0));
+    auto d1Lit =
+        rewriter.create<emitc::LiteralOp>(loc, i64Ty, std::to_string(d1));
+
+    // 6) new tensor
+    auto tensor = rewriter.create<emitc::CallOpaqueOp>(
+        loc, ggmlTensorPtrTy, "::ggml_new_tensor_2d",
+        /*args=*/nullptr, /*template_args=*/nullptr,
+        ValueRange{GetDeviceOpConversionPattern::ggml_context, ggmlTypeLit.getResult(),
+                   d0Lit.getResult(), d1Lit.getResult()});
+
+    // 注意：这里不做“填 1”，只创建张量。
+    // 如需填 1，请在运行时侧追加 pass 或 shim（与 GGML 版本紧耦合，不在
+    // lowering 强绑）。
+
+    // 7) 替换 op
+    rewriter.replaceOp(srcOp, tensor.getResult(0));
     return success();
   }
 };
@@ -3447,5 +3543,11 @@ void populateTTNNToEmitCPatterns(mlir::MLIRContext *ctx,
                                                              ctx);
 }
 // ANCHOR_END: op_rewriter_pattern_set_emitc
+
+void populateTTNNToSIPUEmitCPatterns(mlir::MLIRContext *ctx,
+                                     mlir::RewritePatternSet &patterns,
+                                     TypeConverter &typeConverter) {
+  patterns.add<ModuleOpConversionPattern>(typeConverter, ctx);
+}
 
 } // namespace mlir::tt
